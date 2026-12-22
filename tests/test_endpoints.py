@@ -141,6 +141,64 @@ class TestListRecentPayloads:
             assert data[0]["source_honeypot"] == "cowrie"
             assert data[0]["locator"] == "cowrie/downloads/payload.sh"
 
+    def test_pagination_limit_and_offset(self) -> None:
+        """Optional limit and offset parameters slice the deterministic result list."""
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            dionaea_dir = base / "dionaea" / "binaries"
+            dionaea_dir.mkdir(parents=True)
+            now = time.time()
+
+            for idx in range(3):
+                sample = dionaea_dir / f"sample_{idx}.bin"
+                sample.write_bytes(f"payload-{idx}".encode())
+                os.utime(sample, (now - 10 + idx, now - 10 + idx))
+
+            with (
+                patch("app.routes.BASE_DATA_DIR", td),
+                patch("app.routes.HONEYPOT_DIRS", ["dionaea/binaries"]),
+               patch("app.scanner.magic.Magic", side_effect=magic.MagicException("no libmagic")),
+            ):
+                # Limit only
+                resp_limit = client.get(
+                    "/api/v1/payloads/recent",
+                    params={"start_ts": now - 60, "end_ts": now + 60, "limit": 2},
+                )
+                assert resp_limit.status_code == 200
+                assert [item["locator"] for item in resp_limit.json()] == [
+                    "dionaea/binaries/sample_0.bin",
+                    "dionaea/binaries/sample_1.bin",
+                ]
+
+                # Offset + Limit
+                resp_page = client.get(
+                    "/api/v1/payloads/recent",
+                    params={"start_ts": now - 60, "end_ts": now + 60, "offset": 1, "limit": 1},
+                )
+                assert resp_page.status_code == 200
+                assert [item["locator"] for item in resp_page.json()] == [
+                    "dionaea/binaries/sample_1.bin",
+                ]
+
+                # Offset exceeding total items returns empty list
+                resp_empty = client.get(
+                    "/api/v1/payloads/recent",
+                    params={"start_ts": now - 60, "end_ts": now + 60, "offset": 10},
+                )
+                assert resp_empty.status_code == 200
+                assert resp_empty.json() == []
+
+    def test_pagination_invalid_params_return_422(self) -> None:
+        """Negative offset or non-positive limit must return 422 Unprocessable Content."""
+        now = time.time()
+        for invalid_params in [
+            {"start_ts": now - 60, "end_ts": now + 60, "limit": 0},
+            {"start_ts": now - 60, "end_ts": now + 60, "limit": -5},
+            {"start_ts": now - 60, "end_ts": now + 60, "offset": -1},
+        ]:
+            response = client.get("/api/v1/payloads/recent", params=invalid_params)
+            assert response.status_code == 422
+
     def test_start_ts_after_end_ts_returns_422(self) -> None:
         """start_ts > end_ts should be rejected."""
         response = client.get(
