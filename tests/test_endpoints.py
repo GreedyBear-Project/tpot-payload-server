@@ -157,7 +157,7 @@ class TestListRecentPayloads:
             with (
                 patch("app.routes.BASE_DATA_DIR", td),
                 patch("app.routes.HONEYPOT_DIRS", ["dionaea/binaries"]),
-               patch("app.scanner.magic.Magic", side_effect=magic.MagicException("no libmagic")),
+                patch("app.scanner.magic.Magic", side_effect=magic.MagicException("no libmagic")),
             ):
                 # Limit only
                 resp_limit = client.get(
