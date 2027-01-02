@@ -14,6 +14,8 @@ from unittest.mock import patch
 import magic
 
 from app.scanner import (
+    _compute_cached_metadata,
+    _extract_metadata,
     _get_mime_type,
     derive_source_honeypot,
     scan_payloads_by_range,
@@ -186,3 +188,95 @@ class TestScanPayloadsByRange:
                 )
 
             assert results == []
+
+
+class TestMetadataCache:
+    """Unit tests for metadata caching in app.scanner."""
+
+    def setup_method(self) -> None:
+        """Clear the metadata cache before each test."""
+        _compute_cached_metadata.cache_clear()
+
+    def teardown_method(self) -> None:
+        """Clear the metadata cache after each test."""
+        _compute_cached_metadata.cache_clear()
+
+    def test_cache_hit_skips_recomputing_hashes_and_mime(self) -> None:
+        """Repeated lookups for unchanged (path, mtime, size) should hit cache."""
+        with tempfile.TemporaryDirectory() as td:
+            payload = Path(td) / "sample.bin"
+            payload.write_bytes(b"hello payload")
+            stat_result = payload.stat()
+            fake_hashes = {"md5": "a" * 32, "sha1": "b" * 40, "sha256": "c" * 64}
+
+            with (
+                patch("app.scanner.compute_hashes", return_value=fake_hashes) as mock_hash,
+                patch("app.scanner._get_mime_type", return_value="application/octet-stream") as mock_mime,
+                patch("app.scanner.magic.Magic", side_effect=magic.MagicException("no magic")),
+            ):
+                first = _extract_metadata(payload, stat_result.st_mtime, stat_result.st_size)
+                second = _extract_metadata(payload, stat_result.st_mtime, stat_result.st_size)
+
+            assert first == second
+            assert mock_hash.call_count == 1
+            assert mock_mime.call_count == 1
+
+    def test_cache_recomputes_when_mtime_or_size_changes(self) -> None:
+        """Changing mtime or size must miss the cache and recompute metadata."""
+        with tempfile.TemporaryDirectory() as td:
+            payload = Path(td) / "sample.bin"
+            payload.write_bytes(b"hello payload")
+            stat_result = payload.stat()
+            fake_hashes = {"md5": "a" * 32, "sha1": "b" * 40, "sha256": "c" * 64}
+
+            with (
+                patch("app.scanner.compute_hashes", return_value=fake_hashes) as mock_hash,
+                patch("app.scanner.magic.Magic", side_effect=magic.MagicException("no magic")),
+            ):
+                _extract_metadata(payload, stat_result.st_mtime, stat_result.st_size)
+                _extract_metadata(payload, stat_result.st_mtime + 1.0, stat_result.st_size)
+                _extract_metadata(payload, stat_result.st_mtime + 1.0, stat_result.st_size + 5)
+
+            assert mock_hash.call_count == 3
+
+    def test_failed_hash_reads_are_not_cached(self) -> None:
+        """Transient hash failures returning {} must not be cached."""
+        with tempfile.TemporaryDirectory() as td:
+            payload = Path(td) / "sample.bin"
+            payload.write_bytes(b"hello payload")
+            stat_result = payload.stat()
+            fake_hashes = {"md5": "a" * 32, "sha1": "b" * 40, "sha256": "c" * 64}
+
+            with (
+                patch("app.scanner.compute_hashes", side_effect=[{}, fake_hashes]) as mock_hash,
+                patch("app.scanner.magic.Magic", side_effect=magic.MagicException("no magic")),
+            ):
+                first = _extract_metadata(payload, stat_result.st_mtime, stat_result.st_size)
+                second = _extract_metadata(payload, stat_result.st_mtime, stat_result.st_size)
+
+            assert first is None
+            assert second is not None
+            assert second["sha256"] == "c" * 64
+            assert mock_hash.call_count == 2
+
+    def test_returned_dict_is_a_copy_and_does_not_mutate_cache(self) -> None:
+        """Caller mutations like source_honeypot or locator must not leak into cache."""
+        with tempfile.TemporaryDirectory() as td:
+            payload = Path(td) / "sample.bin"
+            payload.write_bytes(b"hello payload")
+            stat_result = payload.stat()
+            fake_hashes = {"md5": "a" * 32, "sha1": "b" * 40, "sha256": "c" * 64}
+
+            with (
+                patch("app.scanner.compute_hashes", return_value=fake_hashes),
+                patch("app.scanner.magic.Magic", side_effect=magic.MagicException("no magic")),
+            ):
+                first = _extract_metadata(payload, stat_result.st_mtime, stat_result.st_size)
+                assert first is not None
+                first["source_honeypot"] = "mutated"
+                first["locator"] = "mutated/sample.bin"
+                second = _extract_metadata(payload, stat_result.st_mtime, stat_result.st_size)
+
+            assert second is not None
+            assert "source_honeypot" not in second
+            assert "locator" not in second

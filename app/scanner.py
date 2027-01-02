@@ -7,6 +7,7 @@ any sample.
 
 import logging
 from collections.abc import Generator
+from functools import lru_cache
 from pathlib import Path
 
 import magic
@@ -14,6 +15,12 @@ import magic
 from app.hasher import compute_hashes
 
 logger = logging.getLogger(__name__)
+
+METADATA_CACHE_MAXSIZE = 4096
+
+
+class _MetadataReadError(Exception):
+    """Sentinel raised when metadata cannot be computed so failures are not cached."""
 
 
 def _get_mime_type(file_path: Path, mime: magic.Magic | None) -> str:
@@ -84,19 +91,21 @@ def _scan_files(directory: Path | str) -> Generator[tuple[Path, float, int]]:
         yield file_path, stat_result.st_mtime, stat_result.st_size
 
 
-def _extract_metadata(
-    file_path: Path,
+@lru_cache(maxsize=METADATA_CACHE_MAXSIZE)
+def _compute_cached_metadata(
+    file_path_str: str,
     mtime: float,
     size: int,
-    mime: magic.Magic | None,
-) -> dict | None:
-    """Helper to compute hashes and assemble base metadata."""
+) -> dict[str, str | float | int | None]:
+    """Compute and cache hashes and MIME type keyed by (file_path, mtime, size)."""
+    file_path = Path(file_path_str)
     hashes = compute_hashes(file_path)
     if not hashes:
-        return None
+        raise _MetadataReadError
 
+    mime = _init_magic()
     return {
-        "file_path": str(file_path),
+        "file_path": file_path_str,
         "mime_type": _get_mime_type(file_path, mime),
         "md5": hashes.get("md5"),
         "sha1": hashes.get("sha1"),
@@ -104,6 +113,26 @@ def _extract_metadata(
         "mtime": mtime,
         "size": size,
     }
+
+
+def _extract_metadata(
+    file_path: Path,
+    mtime: float,
+    size: int,
+    mime: magic.Magic | None = None,
+) -> dict | None:
+    """Return cached base metadata copy for (file_path, mtime, size).
+
+    The optional ``mime`` argument is kept for signature compatibility; MIME
+    detection runs only on cache misses inside :func:`_compute_cached_metadata`
+    so unhashable ``magic.Magic`` instances stay out of the cache key.
+    """
+    del mime
+    try:
+        cached = _compute_cached_metadata(str(file_path), mtime, size)
+    except _MetadataReadError:
+        return None
+    return dict(cached)
 
 
 def scan_payloads_by_range(
@@ -128,8 +157,6 @@ def scan_payloads_by_range(
     Yields:
         dict: Payload metadata including ``source_honeypot``.
     """
-    mime = _init_magic()
-
     logger.info(
         "Scanning %s for payloads with mtime in [%s, %s]",
         directory,
@@ -139,7 +166,7 @@ def scan_payloads_by_range(
 
     for file_path, mtime, size in _scan_files(directory):
         if start_ts <= mtime <= end_ts:
-            meta = _extract_metadata(file_path, mtime, size, mime)
+            meta = _extract_metadata(file_path, mtime, size)
             if meta:
                 meta["source_honeypot"] = derive_source_honeypot(
                     str(file_path),
