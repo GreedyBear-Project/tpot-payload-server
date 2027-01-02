@@ -34,9 +34,17 @@ router = APIRouter(prefix="/api/v1/payloads", tags=["payloads"])
     description=("Scan all configured honeypot directories for files whose modification time falls within the given time window and return their metadata."),
 )
 def list_recent_payloads(
-    start_ts: Annotated[float, Query(description="Start of the time window (Unix timestamp, inclusive)")],
-    end_ts: Annotated[float, Query(description="End of the time window (Unix timestamp, inclusive)")],
+    start_ts: Annotated[float, Query(description="Start of the time window (Unix timestamp, inclusive).")],
+    end_ts: Annotated[float, Query(description="End of the time window (Unix timestamp, inclusive).")],
     _api_key: Annotated[str | None, Depends(verify_api_key)],
+    limit: Annotated[
+        int | None,
+        Query(ge=1, le=1000, description="Maximum number of payloads to return. Omit to return all matching payloads."),
+    ] = None,
+    offset: Annotated[
+        int,
+        Query(ge=0, description="Number of matching payloads to skip before returning results."),
+    ] = 0,
 ) -> list[dict]:
     """Return metadata for files modified between start_ts and end_ts.
 
@@ -44,6 +52,8 @@ def list_recent_payloads(
         start_ts: Unix timestamp for the start of the scan window.
         end_ts: Unix timestamp for the end of the scan window.
         _api_key: Injected by the auth dependency; unused in logic.
+        limit: Optional maximum number of items to return.
+        offset: Number of items to skip from the start of the result list.
 
     Returns:
         A list of payload metadata dictionaries.
@@ -64,11 +74,23 @@ def list_recent_payloads(
                 start_ts=start_ts,
                 end_ts=end_ts,
                 base_dir=BASE_DATA_DIR,
-            ),
+            )
         )
 
-    logger.info("Found %d payloads in window [%s, %s]", len(results), start_ts, end_ts)
-    return results
+    results.sort(key=lambda item: (item["mtime"], item["locator"]))
+    total_count = len(results)
+    paginated_results = results[offset : offset + limit] if limit is not None else results[offset:]
+
+    logger.info(
+        "Found %d payloads in window [%s, %s] (returning %d, offset=%d, limit=%s)",
+        total_count,
+        start_ts,
+        end_ts,
+        len(paginated_results),
+        offset,
+        limit,
+    )
+    return paginated_results
 
 
 def _resolve_locator(locator: str) -> Path:
